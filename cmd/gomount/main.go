@@ -180,8 +180,16 @@ func createDriverManager(cfg *config.Config) *drivers.Manager {
 	return mgr
 }
 
+func loadConfig(cmd *cobra.Command, showIncludes bool) (*config.Config, error) {
+	cfg, report, err := config.LoadConfigWithReport(configPath)
+	if showIncludes && report != nil && len(report.Includes) > 0 {
+		tui.PrintIncludeReport(cmd.ErrOrStderr(), report)
+	}
+	return cfg, err
+}
+
 func runList(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, true)
 	if err != nil {
 		return err
 	}
@@ -220,7 +228,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 }
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, false)
 	if err != nil {
 		return err
 	}
@@ -244,7 +252,7 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 }
 
 func runDaemonDown(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, false)
 	if err != nil {
 		return err
 	}
@@ -806,7 +814,7 @@ func unmountEntries(ctx context.Context, mgr *drivers.Manager, entries []*config
 }
 
 func runMount(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, true)
 	if err != nil {
 		return err
 	}
@@ -845,7 +853,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 }
 
 func runUmount(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, true)
 	if err != nil {
 		return err
 	}
@@ -884,7 +892,7 @@ func runUmount(cmd *cobra.Command, args []string) error {
 }
 
 func runInteractive(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, true)
 	if err != nil {
 		return err
 	}
@@ -1045,7 +1053,7 @@ func predictNeedsSudo(path string) bool {
 }
 
 func runMkdir(cmd *cobra.Command, args []string) error {
-	cfg, err := config.LoadConfig(configPath)
+	cfg, err := loadConfig(cmd, true)
 	if err != nil {
 		return err
 	}

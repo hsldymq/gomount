@@ -460,3 +460,160 @@ mounts:
 		t.Errorf("expected declaration order preserved: zebra, alpha; got %s, %s", cfg.Mounts[0].Name, cfg.Mounts[1].Name)
 	}
 }
+
+func TestLoadConfigWithReport_NoIncludes(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTestFile(t, dir, "config.yaml", `
+mounts:
+  - name: local
+    type: sshfs
+    mount_dir_path: ~/mnt/local
+    sshfs:
+      host: local.example.com
+      remote_path: /local
+`)
+	_, report, err := LoadConfigWithReport(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report == nil {
+		t.Fatal("expected non-nil report")
+	}
+	if len(report.Includes) != 0 {
+		t.Fatalf("expected 0 include events, got %d: %+v", len(report.Includes), report.Includes)
+	}
+}
+
+func TestLoadConfigWithReport_RecursiveGlobMissingAndDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	extraDir := filepath.Join(dir, "extra")
+	if err := os.MkdirAll(extraDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	teamPath := writeTestFile(t, dir, "team.yaml", `
+mounts:
+  - name: team-a
+    type: sshfs
+    mount_dir_path: ~/mnt/team-a
+    sshfs:
+      host: team-a.example.com
+      remote_path: /a
+  - name: team-b
+    type: sshfs
+    mount_dir_path: ~/mnt/team-b
+    sshfs:
+      host: team-b.example.com
+      remote_path: /b
+`)
+	workPath := writeTestFile(t, dir, "work.yaml", `
+include:
+  - team.yaml
+mounts:
+  - name: work-a
+    type: sshfs
+    mount_dir_path: ~/mnt/work-a
+    sshfs:
+      host: work-a.example.com
+      remote_path: /work
+`)
+	extraAPath := writeTestFile(t, extraDir, "a.yaml", `
+mounts:
+  - name: extra-a
+    type: sshfs
+    mount_dir_path: ~/mnt/extra-a
+    sshfs:
+      host: extra-a.example.com
+      remote_path: /ea
+`)
+	extraBPath := writeTestFile(t, extraDir, "b.yaml", `
+mounts:
+  - name: extra-b
+    type: sshfs
+    mount_dir_path: ~/mnt/extra-b
+    sshfs:
+      host: extra-b.example.com
+      remote_path: /eb
+`)
+	rootPath := writeTestFile(t, dir, "config.yaml", `
+include:
+  - work.yaml
+  - "extra/*.yaml"
+  - "nomatch/*.yaml"
+  - missing.yaml
+  - work.yaml
+`)
+
+	cfg, report, err := LoadConfigWithReport(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Mounts) != 5 {
+		t.Fatalf("expected 5 mounts, got %d", len(cfg.Mounts))
+	}
+	if len(report.Includes) != 6 {
+		t.Fatalf("expected 6 include events, got %d: %+v", len(report.Includes), report.Includes)
+	}
+
+	expected := []struct {
+		path       string
+		sourcePath string
+		isDirect   bool
+		status     IncludeStatus
+		mountCount int
+		reason     string
+	}{
+		{workPath, rootPath, true, IncludeStatusLoaded, 1, ""},
+		{teamPath, workPath, false, IncludeStatusLoaded, 2, ""},
+		{extraAPath, rootPath, true, IncludeStatusLoaded, 1, ""},
+		{extraBPath, rootPath, true, IncludeStatusLoaded, 1, ""},
+		{filepath.Join(dir, "missing.yaml"), rootPath, true, IncludeStatusNotFound, 0, "file not found"},
+		{workPath, rootPath, true, IncludeStatusSkipped, 0, "already loaded"},
+	}
+
+	for i, want := range expected {
+		got := report.Includes[i]
+		if got.Path != want.path || got.SourcePath != want.sourcePath || got.IsDirect != want.isDirect ||
+			got.Status != want.status || got.MountCount != want.mountCount || got.Reason != want.reason {
+			t.Errorf("event[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+}
+
+func TestLoadConfigWithReport_FailedIncludedFileRecorded(t *testing.T) {
+	dir := t.TempDir()
+	okPath := writeTestFile(t, dir, "ok.yaml", `
+mounts:
+  - name: ok
+    type: sshfs
+    mount_dir_path: ~/mnt/ok
+    sshfs:
+      host: ok.example.com
+      remote_path: /ok
+`)
+	brokenPath := writeTestFile(t, dir, "broken.yaml", `
+mounts:
+  - name: broken
+    type: sshfs
+    mount_dir_path: ~/mnt/broken
+`)
+	rootPath := writeTestFile(t, dir, "config.yaml", `
+include:
+  - ok.yaml
+  - broken.yaml
+`)
+
+	_, report, err := LoadConfigWithReport(rootPath)
+	if err == nil {
+		t.Fatal("expected error for broken included file")
+	}
+	if report == nil || len(report.Includes) != 2 {
+		t.Fatalf("expected 2 include events in report, got %+v", report)
+	}
+	if report.Includes[0].Path != okPath || report.Includes[0].Status != IncludeStatusLoaded {
+		t.Errorf("unexpected first event: %+v", report.Includes[0])
+	}
+	if report.Includes[1].Path != brokenPath || report.Includes[1].Status != IncludeStatusFailed || report.Includes[1].Err == nil {
+		t.Errorf("unexpected second event: %+v", report.Includes[1])
+	}
+}

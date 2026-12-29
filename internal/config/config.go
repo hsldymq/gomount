@@ -25,23 +25,57 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "gomount.yaml")
 }
 
+// IncludeStatus 表示单个 include 项的载入状态
+type IncludeStatus string
+
+const (
+	IncludeStatusLoaded   IncludeStatus = "loaded"
+	IncludeStatusNotFound IncludeStatus = "not_found"
+	IncludeStatusSkipped  IncludeStatus = "skipped"
+	IncludeStatusFailed   IncludeStatus = "failed"
+)
+
+// IncludeEvent 记录单个 include 文件的载入结果
+type IncludeEvent struct {
+	Path       string
+	SourcePath string
+	IsDirect   bool
+	Status     IncludeStatus
+	MountCount int
+	Reason     string
+	Err        error
+}
+
+// LoadReport 记录配置载入过程中的 include 轨迹
+type LoadReport struct {
+	RootPath string
+	Includes []IncludeEvent
+}
+
 // LoadConfig 从指定路径或默认路径载入配置
 func LoadConfig(path string) (*Config, error) {
+	cfg, _, err := LoadConfigWithReport(path)
+	return cfg, err
+}
+
+// LoadConfigWithReport 从指定路径或默认路径载入配置并返回 include 载入报告
+func LoadConfigWithReport(path string) (*Config, *LoadReport, error) {
 	if path == "" {
 		path = DefaultConfigPath()
 	}
 	return doLoad(path)
 }
 
-func doLoad(path string) (*Config, error) {
+func doLoad(path string) (*Config, *LoadReport, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, &ConfigError{Path: path, Err: fmt.Errorf("failed to resolve absolute path: %w", err)}
+		return nil, nil, &ConfigError{Path: path, Err: fmt.Errorf("failed to resolve absolute path: %w", err)}
 	}
 
-	cfg, err := loadRecursive(absPath, make(map[string]bool))
+	report := &LoadReport{RootPath: absPath}
+	cfg, err := loadRecursive(absPath, "", 0, make(map[string]bool), report)
 	if err != nil {
-		return nil, err
+		return nil, report, err
 	}
 
 	if cfg.Sorting != nil && len(cfg.Sorting.By) > 0 {
@@ -52,20 +86,14 @@ func doLoad(path string) (*Config, error) {
 		cfg.Daemon = &DaemonConfig{}
 	}
 	if err := cfg.Daemon.Validate(); err != nil {
-		return nil, &ConfigError{Path: absPath, Err: err}
-	}
-
-	for i := range cfg.Mounts {
-		if err := cfg.Mounts[i].ValidateDriverConfig(); err != nil {
-			return nil, &ConfigError{Path: absPath, Err: err}
-		}
+		return nil, report, &ConfigError{Path: absPath, Err: err}
 	}
 
 	if err := cfg.Normalize(); err != nil {
-		return nil, &ConfigError{Path: absPath, Err: fmt.Errorf("failed to normalize config: %w", err)}
+		return nil, report, &ConfigError{Path: absPath, Err: fmt.Errorf("failed to normalize config: %w", err)}
 	}
 
-	return cfg, nil
+	return cfg, report, nil
 }
 
 func (d *DaemonConfig) Validate() error {
@@ -77,45 +105,99 @@ func (d *DaemonConfig) Validate() error {
 	}
 }
 
-func loadRecursive(path string, visited map[string]bool) (*Config, error) {
+func loadRecursive(path string, sourcePath string, depth int, visited map[string]bool, report *LoadReport) (*Config, error) {
 	var err error
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return nil, &ConfigError{Path: path, Err: fmt.Errorf("failed to resolve absolute path: %w", err)}
 	}
 
+	recordFailed := func(err error) {
+		if depth > 0 && report != nil {
+			report.Includes = append(report.Includes, IncludeEvent{
+				Path:       path,
+				SourcePath: sourcePath,
+				IsDirect:   depth == 1,
+				Status:     IncludeStatusFailed,
+				Err:        err,
+			})
+		}
+	}
+
 	if visited[path] {
+		if depth > 0 && report != nil {
+			report.Includes = append(report.Includes, IncludeEvent{
+				Path:       path,
+				SourcePath: sourcePath,
+				IsDirect:   depth == 1,
+				Status:     IncludeStatusSkipped,
+				Reason:     "already loaded",
+			})
+		}
 		return &Config{}, nil
 	}
 	visited[path] = true
 
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return nil, &ConfigError{Path: path, Err: fmt.Errorf("config file not found")}
+		notFoundErr := fmt.Errorf("config file not found")
+		recordFailed(notFoundErr)
+		return nil, &ConfigError{Path: path, Err: notFoundErr}
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, &ConfigError{Path: path, Err: fmt.Errorf("failed to read config: %w", err)}
+		readErr := fmt.Errorf("failed to read config: %w", err)
+		recordFailed(readErr)
+		return nil, &ConfigError{Path: path, Err: readErr}
 	}
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, &ConfigError{Path: path, Err: fmt.Errorf("failed to parse config: %w", err)}
+		parseErr := fmt.Errorf("failed to parse config: %w", err)
+		recordFailed(parseErr)
+		return nil, &ConfigError{Path: path, Err: parseErr}
 	}
 
 	for i := range cfg.Mounts {
 		if err := validate.Struct(cfg.Mounts[i]); err != nil {
-			return nil, &ConfigError{Path: path, Err: fmt.Errorf("mount entry validation failed: %w", err)}
+			valErr := fmt.Errorf("mount entry validation failed: %w", err)
+			recordFailed(valErr)
+			return nil, &ConfigError{Path: path, Err: valErr}
+		}
+		if err := cfg.Mounts[i].ValidateDriverConfig(); err != nil {
+			recordFailed(err)
+			return nil, &ConfigError{Path: path, Err: err}
 		}
 	}
 
+	if err := cfg.checkNameConflicts(); err != nil {
+		recordFailed(err)
+		return nil, &ConfigError{Path: path, Err: err}
+	}
+
+	if depth > 0 && report != nil {
+		report.Includes = append(report.Includes, IncludeEvent{
+			Path:       path,
+			SourcePath: sourcePath,
+			IsDirect:   depth == 1,
+			Status:     IncludeStatusLoaded,
+			MountCount: len(cfg.Mounts),
+		})
+	}
+
 	for _, includePattern := range cfg.Include {
-		files, warn := resolveIncludePaths(includePattern, filepath.Dir(path))
-		if warn != "" {
-			fmt.Fprintln(os.Stderr, warn)
+		files, missingPath := resolveIncludePaths(includePattern, filepath.Dir(path))
+		if missingPath != "" && report != nil {
+			report.Includes = append(report.Includes, IncludeEvent{
+				Path:       missingPath,
+				SourcePath: path,
+				IsDirect:   depth == 0,
+				Status:     IncludeStatusNotFound,
+				Reason:     "file not found",
+			})
 		}
 		for _, file := range files {
-			included, err := loadRecursive(file, visited)
+			included, err := loadRecursive(file, path, depth+1, visited, report)
 			if err != nil {
 				return nil, err
 			}
@@ -145,6 +227,9 @@ func resolveIncludePaths(pattern string, baseDir string) ([]string, string) {
 	if !filepath.IsAbs(expanded) {
 		expanded = filepath.Join(baseDir, expanded)
 	}
+	if absExpanded, err := filepath.Abs(expanded); err == nil {
+		expanded = absExpanded
+	}
 
 	matches, err := filepath.Glob(expanded)
 	if err != nil {
@@ -155,7 +240,7 @@ func resolveIncludePaths(pattern string, baseDir string) ([]string, string) {
 		if containsGlobChars(expanded) {
 			return nil, ""
 		}
-		return nil, fmt.Sprintf("WARNING: included file not found: %s", pattern)
+		return nil, expanded
 	}
 
 	return matches, ""

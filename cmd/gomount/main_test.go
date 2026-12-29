@@ -357,3 +357,79 @@ func TestEntriesNeedSudoReturnsTrueWhenAnySelectedDriverNeedsSudo(t *testing.T) 
 		t.Fatal("expected smb selection to need sudo on Linux")
 	}
 }
+
+func TestLoadConfigPrintsIncludeReportWhenEnabled(t *testing.T) {
+	dir := t.TempDir()
+	writeMainTestFile(t, dir, "shared.yaml", `
+mounts:
+  - name: shared
+    type: sshfs
+    mount_dir_path: ~/mnt/shared
+    sshfs:
+      host: shared.example.com
+      remote_path: /data
+`)
+	path := writeMainTestFile(t, dir, "config.yaml", `
+include:
+  - shared.yaml
+  - missing.yaml
+`)
+
+	oldConfigPath := configPath
+	configPath = path
+	t.Cleanup(func() { configPath = oldConfigPath })
+
+	cmd := &cobra.Command{}
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+
+	if _, err := loadConfig(cmd, true); err != nil {
+		t.Fatal(err)
+	}
+
+	got := stderr.String()
+	if !strings.Contains(got, "Included configs:") {
+		t.Fatalf("expected include report header, got %q", got)
+	}
+	if !strings.Contains(got, "✓ Loaded (1 mount)") {
+		t.Fatalf("expected loaded status in report, got %q", got)
+	}
+	if !strings.Contains(got, "! Warning: file not found") {
+		t.Fatalf("expected not found warning in report, got %q", got)
+	}
+}
+
+func TestRunDaemonStatusSkipsIncludeReport(t *testing.T) {
+	dir := t.TempDir()
+	writeMainTestFile(t, dir, "shared.yaml", `
+mounts:
+  - name: shared
+    type: sshfs
+    mount_dir_path: ~/mnt/shared
+    sshfs:
+      host: shared.example.com
+      remote_path: /data
+`)
+	path := writeMainTestFile(t, dir, "config.yaml", `
+daemon:
+  socket_path: ./custom.sock
+include:
+  - shared.yaml
+`)
+
+	oldConfigPath := configPath
+	configPath = path
+	t.Cleanup(func() { configPath = oldConfigPath })
+
+	cmd := &cobra.Command{}
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+
+	if err := runDaemonStatus(cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("expected daemon status to skip include report, got stderr %q", errBuf.String())
+	}
+}
